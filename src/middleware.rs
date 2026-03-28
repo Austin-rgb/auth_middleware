@@ -1,44 +1,12 @@
+use actix_web::Error;
+use actix_web::HttpMessage;
 use actix_web::dev::{Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::error::ErrorUnauthorized;
 use actix_web::http::header;
-use actix_web::HttpMessage;
-use actix_web::Error;
-use futures_util::future::{ready, LocalBoxFuture, Ready};
+use futures_util::future::{LocalBoxFuture, Ready, ready};
+use libsigners::{HS256Signer, Signer};
+use std::env;
 use std::rc::Rc;
-use tokio::net::UnixStream;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use serde_json::json;
-
-use crate::common::{Claims,signer_socket};
-
-pub async fn validate_jwt(token: &str) -> Result<Claims, anyhow::Error> {
-    let path = signer_socket();
-
-    let stream = UnixStream::connect(&path).await?;
-    let (r, mut w) = stream.into_split();
-    let mut reader = BufReader::new(r);
-
-    let request = json!({
-        "cmd": "validate",
-        "token": token
-    });
-
-    w.write_all(format!("{}\n", request).as_bytes()).await?;
-
-    let mut response = String::new();
-    reader.read_line(&mut response).await?;
-
-    let response = response.trim();
-
-    if let Some(claims_json) = response.strip_prefix("VALID ") {
-        let claims: Claims = serde_json::from_str(claims_json)?;
-        Ok(claims)
-    } else if let Some(err) = response.strip_prefix("ERROR ") {
-        Err(anyhow::anyhow!("JWT validation failed: {}", err))
-    } else {
-        Err(anyhow::anyhow!("Invalid signer response: {}", response))
-    }
-}
 
 pub struct Auth;
 
@@ -55,14 +23,18 @@ where
     type Future = Ready<Result<Self::Transform, Self::InitError>>;
 
     fn new_transform(&self, service: S) -> Self::Future {
+        let secret = env::var("SECRET").expect("var SECRET not set");
+        let signer = Rc::new(HS256Signer::new(secret));
         ready(Ok(AuthMiddleware {
             service: Rc::new(service),
+            signer,
         }))
     }
 }
 
 pub struct AuthMiddleware<S> {
     service: Rc<S>,
+    signer: Rc<HS256Signer>,
 }
 
 impl<S, B> Service<ServiceRequest> for AuthMiddleware<S>
@@ -77,36 +49,37 @@ where
 
     actix_web::dev::forward_ready!(service);
 
-fn call(&self, req: ServiceRequest) -> Self::Future {
-    let svc = Rc::clone(&self.service);
+    fn call(&self, req: ServiceRequest) -> Self::Future {
+        let svc = Rc::clone(&self.service);
+        let signer = Rc::clone(&self.signer);
 
-    Box::pin(async move {
-        let auth_header = req.headers().get(header::AUTHORIZATION)
-            .ok_or_else(|| ErrorUnauthorized("Missing authorization header"))?;
+        Box::pin(async move {
+            let token: Option<String> = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|h| h.to_str().ok())
+                .map(|s| s.replace("Bearer ", ""))
+                .or_else(|| req.cookie("access_token").map(|c| c.value().to_string()));
 
-        let header_str = auth_header.to_str()
-            .map_err(|_| ErrorUnauthorized("Invalid authorization header"))?;
+            let token = match token {
+                Some(t) => t,
+                None => return Err(ErrorUnauthorized("Missing authorization header")),
+            };
 
-        if !header_str.starts_with("Bearer ") {
-            return Err(ErrorUnauthorized("Invalid authorization header format"));
-        }
+            // Validate token and get claims
+            let claims = match signer.validate(&token) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("JWT validation error: {:?}", e);
+                    return Err(ErrorUnauthorized("Invalid or expired token"));
+                }
+            };
 
-        let token = header_str.trim_start_matches("Bearer ").trim();
+            // store claims in request extensions
+            req.extensions_mut().insert(claims);
 
-        // << NOW WE CAN AWAIT >>
-        let claims = match validate_jwt(token).await {
-            Ok(c) => c,
-            Err(e) => {
-                println!("JWT validation error: {:?}", e);
-                return Err(ErrorUnauthorized("Invalid or expired token"));
-            }
-        };
-
-        // store claims in request extensions
-        req.extensions_mut().insert(claims);
-
-        // forward request to next service
-        svc.call(req).await
-    })
-}
+            // forward request to next service
+            svc.call(req).await
+        })
+    }
 }
