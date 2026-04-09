@@ -5,10 +5,10 @@ use actix_web::error::ErrorUnauthorized;
 use actix_web::http::header;
 use futures_util::future::{LocalBoxFuture, Ready, ready};
 use libsigners::Validate;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct Auth {
-    pub validator: Rc<dyn Validate>,
+    pub validator: Arc<dyn Validate>,
 }
 
 impl<S, B> Transform<S, ServiceRequest> for Auth
@@ -25,15 +25,15 @@ where
 
     fn new_transform(&self, service: S) -> Self::Future {
         ready(Ok(AuthMiddleware {
-            service: Rc::new(service),
+            service: Arc::new(service),
             signer: self.validator.clone(),
         }))
     }
 }
 
 pub struct AuthMiddleware<S> {
-    service: Rc<S>,
-    signer: Rc<dyn Validate>,
+    service: Arc<S>,
+    signer: Arc<dyn Validate>,
 }
 
 impl<S, B> Service<ServiceRequest> for AuthMiddleware<S>
@@ -49,8 +49,8 @@ where
     actix_web::dev::forward_ready!(service);
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
-        let svc = Rc::clone(&self.service);
-        let signer = Rc::clone(&self.signer);
+        let svc = Arc::clone(&self.service);
+        let signer = Arc::clone(&self.signer);
 
         Box::pin(async move {
             let token: Option<String> = req
