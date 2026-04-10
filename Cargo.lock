@@ -945,6 +945,7 @@ checksum = "37c93d8daa9d8a012fd8ab92f088405fb202ea0b6ab73ee2482ae66af4f42091"
 [[package]]
 name = "libsigners"
 version = "0.1.0"
+source = "git+https://github.com/Austin-rgb/libsigners#5f66d4575922f3c01058e07a935fa1366e6f119c"
 dependencies = [
  "anyhow",
  "chrono",
